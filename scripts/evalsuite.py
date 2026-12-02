@@ -274,6 +274,23 @@ class OpenAICompat:
             src = None
         return src != "openrouter_in_flight_budget"
 
+    def _wait_for_network(self, max_wait=7200):
+        """Block (up to 2 h) until the endpoint answers anything again. On 11-19 a
+        23:05-23:32 Wi-Fi drop failed every queued Qwen call in minutes (322 error
+        rows to redo); waiting here keeps a short outage from emptying the queue.
+        Returns at once when the endpoint is reachable (a one-off reset)."""
+        import requests  # imported per use in this file (see __init__)
+        t0 = time.time()
+        while True:
+            try:
+                requests.head(self.url.rsplit("/chat/completions", 1)[0], timeout=10,
+                              allow_redirects=False)
+                return True
+            except Exception:  # noqa: BLE001 - still down
+                if time.time() - t0 > max_wait:
+                    return False
+                time.sleep(30)
+
     def _book(self, usage):
         cost = usage.get("cost")
         if isinstance(cost, (int, float)):
@@ -301,6 +318,9 @@ class OpenAICompat:
                                 timeout=self.timeout)
             except Exception as e:  # network
                 last = f"{type(e).__name__}: {e}"
+                import requests
+                if isinstance(e, requests.ConnectionError):
+                    self._wait_for_network()
             else:
                 if r.status_code == 200:
                     try:
@@ -753,17 +773,27 @@ def cmd_run(a, model=None):
 
     # Finish one context before warming another. Its first call runs alone;
     # all workers then serve that context to maximize reads before cache expiry.
+    # --book-parallel N runs N books' groups at once, sharing the worker pool (11-19:
+    # Qwen through Alibaba averaged ~20 min a book, so one book at a time took ~33 h
+    # for 99 books while most workers sat idle). Caching is per book, so it is unchanged.
     with cf.ThreadPoolExecutor(max_workers=a.workers) as pool:
-        tools = []
-        for key, us in groups.items():
+        tools = [u for key, us in groups.items() if isinstance(key, tuple) for u in us]
+        books = [us for key, us in groups.items() if not isinstance(key, tuple)]
+
+        def book(us):
             if stop.is_set():
-                break
-            if isinstance(key, tuple):  # tools: nothing cached, each call on its own
-                tools.extend(us)
-            else:
-                one(us[0])
-                if not stop.is_set():
-                    list(pool.map(one, us[1:]))
+                return
+            one(us[0])
+            if not stop.is_set():
+                list(pool.map(one, us[1:]))
+
+        n_par = max(1, getattr(a, "book_parallel", 1) or 1)
+        if n_par == 1:
+            for us in books:
+                book(us)
+        else:
+            with cf.ThreadPoolExecutor(max_workers=n_par) as bp:
+                list(bp.map(book, books))
         if not stop.is_set():
             list(pool.map(one, tools))
     if fatal:
@@ -1318,6 +1348,9 @@ def main():
                    help="seconds per call; a compaction summary of a multi-book context on a "
                         "frontier model can take 20+ min (900 failed on GPT-6.1 Sol)")
     p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--book-parallel", type=int, default=1,
+                   help="books (context groups) run at once; each still makes its first "
+                        "call alone before the rest, to write its cache once")
     p.add_argument("--ids"), p.add_argument("--types")
     p.add_argument("--reviewed-only", action="store_true",
                    help="skip questions still Awaiting verification")
