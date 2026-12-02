@@ -2,12 +2,12 @@
 # Scheduled every 5 hours (task "mm-bench agy window"); skips if a run is live.
 $repo = Split-Path -Parent $PSScriptRoot
 $live = Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
-    Where-Object { $_.CommandLine -like '*evalsuite.py run*' }
+    Where-Object { $_.CommandLine -like '*evalsuite.py*run*antigravity*' }  # only the Gemini run (2026-11-07: the old filter also matched the OpenRouter runs)
 Set-Location $repo
 if ($live) {
     # A run started without --quota-exit idles on the quota forever; replace it
     # when its newest log ends on a quota wait, otherwise leave it working.
-    $last = Get-ChildItem verify\agy_*.log | Sort-Object LastWriteTime | Select-Object -Last 1
+    $last = Get-ChildItem verify\agy_run_*.log, verify\agy_window_*.log | Sort-Object LastWriteTime | Select-Object -Last 1
     $tail = if ($last) { Get-Content $last.FullName -Tail 1 } else { '' }
     if ($tail -notmatch 'quota reached') { exit 0 }
     $live | ForEach-Object { taskkill /PID $_.ProcessId /F | Out-Null }
